@@ -4,7 +4,6 @@ import android.content.Context;
 import android.os.Build;
 import android.text.TextUtils;
 import android.util.Log;
-import android.webkit.WebView;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,6 +13,7 @@ import java.util.Map;
 import okhttp3.MediaType;
 import za.co.adyo.android.BuildConfig;
 import za.co.adyo.android.R;
+import za.co.adyo.android.helpers.UserAgent;
 
 /**
  * RecordImpressionRequest
@@ -48,11 +48,10 @@ public class RecordImpressionRequest extends AdyoRestRequest {
 
         Map<String, String> map = new HashMap<>();
 
-        try {
-            String userAgent = new WebView(context).getSettings().getUserAgentString();
+        // Read once and reused (UserAgent): a new WebView per impression just for this string cost a few ms each.
+        String userAgent = UserAgent.get(context);
+        if (userAgent != null) {
             map.put("User-Agent", userAgent);
-        } catch (Exception ignore) {
-
         }
 
         map.put("content-type", "application/json");

@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.os.AsyncTask;
 import android.os.Build;
 import android.os.Handler;
+import android.os.SystemClock;
 import androidx.annotation.Nullable;
 import android.text.TextUtils;
 import android.util.AttributeSet;
@@ -66,6 +67,15 @@ public class AdyoZoneView extends FrameLayout {
     private boolean isPaused = false;
     private Handler refreshHandler = new Handler();
     private Runnable refreshRunnable;
+
+    /** When [refreshRunnable] runs (SystemClock.uptimeMillis), or 0 when no rotation is scheduled. */
+    private long rotationDueAt = 0;
+
+    /** Time the rotation timer had left when the zone was paused, or -1 when nothing was waiting. */
+    private long pausedRemainingMs = -1;
+
+    /** Set by [destroy]: the zone loads, rotates and records nothing more until a new placement is requested. */
+    private boolean destroyed = false;
     private Handler requestHandler = new Handler();
     private RequestRunnable requestRunnable;
     private boolean doRequest = false;
@@ -268,6 +278,7 @@ public class AdyoZoneView extends FrameLayout {
      */
     public void requestPlacement(final Activity activity, final PlacementRequestParams params, @Nullable final PlacementRequestListener placementRequestListener) {
 
+        destroyed = false;
         currentParams = params;
 
         if (currentParams.getCreativeType() == null || currentParams.getCreativeType().length == 0)
@@ -307,7 +318,7 @@ public class AdyoZoneView extends FrameLayout {
                         placementRequestListener.onRequestComplete(isFound, placement);
                     }
 
-                    if (isFound) {
+                    if (isFound && !destroyed) {
                         currentPlacement = placement;
                         //Check if the ad should be loaded into the webview
                         if(listener.shouldDisplay(currentPlacement)) {
@@ -338,34 +349,104 @@ public class AdyoZoneView extends FrameLayout {
     }
 
 
-    private void loadPlacement() {
-        WebView webView;
+    /**
+     * The zone's WebView: made for its first creative and reused for every creative after that. A new WebView per
+     * creative (every rotation) cost several ms on the main thread each time, and the old ones were never destroyed.
+     */
+    private WebView webView;
 
-        try {
-            webView = new WebView(context);
+    /** Whether the scaling script is already on [webView]; document-start scripts stay for the WebView's life. */
+    private boolean scalingScriptAdded = false;
+
+    private WebView obtainWebView() {
+        if (webView == null) {
+            try {
+                webView = new WebView(context);
+            }
+            catch (Exception e)
+            {
+                webView = new LollipopFixedWebView(context);
+            }
+            webView.setFocusable(true);
+            webView.setFocusableInTouchMode(true);
+            webView.setLayoutParams(new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            webView.setBackgroundColor(Color.TRANSPARENT);
+            webView.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onCreateWindow(WebView view, boolean dialog, boolean userGesture, android.os.Message resultMsg)
+                {
+                    WebView newWebView = new WebView(getContext());
+                    WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                    transport.setWebView(newWebView);
+                    resultMsg.sendToTarget();
+                    return true;
+                }
+            });
+        } else {
+            webView.stopLoading();
         }
-        catch (Exception e)
-        {
-            webView = new LollipopFixedWebView(context);
+        if (webView.getParent() != this) {
+            if (webView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) webView.getParent()).removeView(webView);
+            }
+            removeAllViews();
+            addView(webView);
         }
-        webView.setFocusable(true);
-        webView.setFocusableInTouchMode(true);
-        webView.setLayoutParams(new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
+        return webView;
+    }
+
+    /**
+     * Destroys the zone's WebView and stops its rotation. Call when the zone will not be shown again; it can still
+     * load a new placement afterwards, which makes a new WebView.
+     */
+    public void destroy() {
+        destroyed = true;
+        refreshHandler.removeCallbacks(refreshRunnable);
+        refreshRunnable = null;
+        rotationDueAt = 0;
+        pausedRemainingMs = -1;
+        doRequest = false;
+        if (requestRunnable != null) {
+            requestHandler.removeCallbacks(requestRunnable);
+        }
+        releaseWebView();
+    }
+
+    /** Removes and destroys the zone's WebView; the next creative gets a new one. */
+    private void releaseWebView() {
         removeAllViews();
-        addView(webView);
+        if (webView != null) {
+            webView.stopLoading();
+            webView.destroy();
+            webView = null;
+            scalingScriptAdded = false;
+        }
+    }
 
-        webView.setBackgroundColor(Color.TRANSPARENT);
+    private void loadPlacement() {
+        WebView webView = obtainWebView();
+
+        // The client is set before the creative loads, so this creative's load reports to it; it ignores whatever
+        // the reused WebView may still report for the creative it showed before (see AdyoZoneViewWebViewClient).
+        AdyoZoneViewWebViewClient adyoWebClient = new AdyoZoneViewWebViewClient();
+        adyoWebClient.setPlacement(currentPlacement, currentParams, currentListener);
+        webView.setWebViewClient(adyoWebClient);
+        webView.getSettings().setSupportMultipleWindows(true);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
+        webView.getSettings().setJavaScriptCanOpenWindowsAutomatically(true);
 
         if (creativeScalingEnabled
                 && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             String scalingScript = getScalingScript(getContext());
-            if (scalingScript != null) {
+            if (scalingScript != null && !scalingScriptAdded) {
                 // "*" matches opaque origins too: image creatives load via loadData(..., null),
                 // which host-based rules silently miss.
                 WebViewCompat.addDocumentStartJavaScript(
                         webView, scalingScript, Collections.singleton("*"));
+                scalingScriptAdded = true;
             }
             // Keep the scaled creative from being dragged/zoomed inside its frame (handoff item c).
             webView.getSettings().setBuiltInZoomControls(false);
@@ -408,6 +489,10 @@ public class AdyoZoneView extends FrameLayout {
                     "</body></html>";
 
 
+            // A fresh WebView's defaults; a reused one may still have a rich media or tag creative's settings.
+            webView.setInitialScale(0);
+            webView.getSettings().setLoadWithOverviewMode(false);
+            webView.getSettings().setUseWideViewPort(false);
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
             webView.getSettings().setJavaScriptEnabled(true);
             webView.getSettings().setDomStorageEnabled(true);
@@ -434,6 +519,7 @@ public class AdyoZoneView extends FrameLayout {
                     "</body></html>";
 
             //The AdyoZone becomes a WebView to handle Rich Media
+            webView.setInitialScale(0); // a fresh WebView's default; a reused one may have had another value
             webView.getSettings().setLoadWithOverviewMode(true);
             webView.getSettings().setUseWideViewPort(true);
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
@@ -500,39 +586,19 @@ public class AdyoZoneView extends FrameLayout {
             });
         }
 
-        AdyoZoneViewWebViewClient adyoWebClient = new AdyoZoneViewWebViewClient();
-        webView.setWebViewClient(adyoWebClient);
-        webView.getSettings().setSupportMultipleWindows(true);
-        webView.setVerticalScrollBarEnabled(false);
-        webView.setHorizontalScrollBarEnabled(false);
-        webView.getSettings().setJavaScriptCanOpenWindowsAutomatically(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         webView.getSettings().setJavaScriptEnabled(true);
         webView.getSettings().setDomStorageEnabled(true);
         // webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
-        webView.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public boolean onCreateWindow(WebView view, boolean dialog, boolean userGesture, android.os.Message resultMsg)
-            {
-                WebView newWebView = new WebView(getContext());
-                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
-                transport.setWebView(newWebView);
-                resultMsg.sendToTarget();
-                return true;
-            }
-        });
-
-
-
-        adyoWebClient.setPlacement(currentPlacement, currentParams, currentListener);
-
     }
 
     /**
      * Clears the ad in the view
      */
     public void clearView() {
-        removeAllViews();
+        // Destroyed rather than kept: a kept WebView still holds the old creative and would show it again before
+        // the next one loads. Clearing is rare (a new community, a pull-to-refresh), so a new WebView then is fine.
+        releaseWebView();
     }
 
 
@@ -541,6 +607,8 @@ public class AdyoZoneView extends FrameLayout {
      */
     public void reset() {
         refreshHandler.removeCallbacks(refreshRunnable);
+        rotationDueAt = 0;
+        pausedRemainingMs = -1;
     }
 
 
@@ -555,9 +623,14 @@ public class AdyoZoneView extends FrameLayout {
         }
 
 
+        /** Whether this creative's load has started, and whether it has finished (it is only handled once). */
+        private boolean started = false;
+        private boolean finished = false;
+
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
 
+            started = true;
             Log.d("ADYO_ZONE_VIEW_" + params.getZoneId(), "Loading creative");
             view.setVisibility(GONE);
 
@@ -568,6 +641,13 @@ public class AdyoZoneView extends FrameLayout {
 
         @Override
         public void onPageFinished(WebView view, String url) {
+
+            // A reused WebView can report the end of the creative it showed before (stopped for this one), and a
+            // load can report finishing twice: either would record an extra impression.
+            if (!started || finished) return;
+            finished = true;
+            // The reused WebView would keep a back/forward entry (the whole creative) for every rotation.
+            view.clearHistory();
 
             CookieSyncManager.getInstance().sync();
 
@@ -648,13 +728,43 @@ public class AdyoZoneView extends FrameLayout {
         return super.onInterceptTouchEvent(ev);
     }
 
+    /**
+     * Pauses or resumes the zone's rotation. Pausing stops the rotation timer where it is; resuming starts it again
+     * with the time it had left, so the creative on show stays and the next one comes when it would have. (Resuming
+     * used to start a fresh full interval, and a timer that ran out while paused was lost.)
+     */
     public void setPausePlacement(boolean isPaused) {
 
-        if (!isPaused && isPaused != this.isPaused)
-            if(listener.shouldRotate(currentPlacement))
-                refreshPlacement();
+        if (isPaused == this.isPaused) {
+            return;
+        }
 
+        // Set first: refresh() below must see the new state (it parks the interval while paused).
         this.isPaused = isPaused;
+
+        long now = SystemClock.uptimeMillis();
+        if (isPaused) {
+            if (refreshRunnable != null && rotationDueAt > 0) {
+                // A rotation is waiting: stop it and keep the time it had left. (rotationDueAt is cleared when the
+                // rotation runs, so a request already on its way is left to reschedule itself when it lands.)
+                refreshHandler.removeCallbacks(refreshRunnable);
+                pausedRemainingMs = Math.max(0, rotationDueAt - now);
+            }
+            rotationDueAt = 0;
+        } else {
+            long remaining = pausedRemainingMs;
+            pausedRemainingMs = -1;
+            if (!destroyed && listener.shouldRotate(currentPlacement)) {
+                if (remaining >= 0 && refreshRunnable != null) {
+                    refreshHandler.removeCallbacks(refreshRunnable);
+                    refreshHandler.postDelayed(refreshRunnable, remaining);
+                    rotationDueAt = now + remaining;
+                } else {
+                    // Nothing saved (no rotation was waiting, or it ran while paused): a full interval from now.
+                    refreshPlacement();
+                }
+            }
+        }
 
         Log.d("ADYO", "Adyo Zone View " + id + " is now paused: " + isPaused);
 
@@ -710,6 +820,7 @@ public class AdyoZoneView extends FrameLayout {
             }
 
             public void run() {
+                rotationDueAt = 0;
                 if (!isPaused) {
 
                     Log.d("ADYO", "Adyo Zone View " + id + " is not paused. Requesting placement");
@@ -723,6 +834,9 @@ public class AdyoZoneView extends FrameLayout {
         }
 
         refreshHandler.removeCallbacks(refreshRunnable);
+        if (destroyed) {
+            return;
+        }
 
 
         //If we have an array of available params we pick a random one out of the list
@@ -734,8 +848,15 @@ public class AdyoZoneView extends FrameLayout {
         //Else just use the currentParams we have
         refreshRunnable = new RefreshRunnable(context, currentParams, currentListener);
 
-        refreshHandler.postDelayed(refreshRunnable,
-                currentPlacement.getRefreshAfter() * 1000);
+        long intervalMs = currentPlacement.getRefreshAfter() * 1000L;
+        if (isPaused) {
+            // A creative that loaded while paused: its interval starts when the zone is resumed.
+            pausedRemainingMs = intervalMs;
+            rotationDueAt = 0;
+        } else {
+            refreshHandler.postDelayed(refreshRunnable, intervalMs);
+            rotationDueAt = SystemClock.uptimeMillis() + intervalMs;
+        }
     }
 
 

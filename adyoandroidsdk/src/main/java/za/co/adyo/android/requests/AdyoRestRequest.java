@@ -29,11 +29,17 @@ public abstract class AdyoRestRequest {
     protected static final String METHOD_POST = "POST";
     protected static final String METHOD_GET = "GET";
 
+    /**
+     * One client for every request. Each OkHttpClient has its own connection and thread pools, so a new one per
+     * request (every placement, rotation and impression) cost time on the main thread and reused no connections.
+     */
+    private static final OkHttpClient SHARED_CLIENT = new OkHttpClient();
+
     protected OkHttpClient okHttpClient;
     private Handler handler;
 
     public AdyoRestRequest() {
-        okHttpClient = new OkHttpClient();
+        okHttpClient = SHARED_CLIENT;
     }
 
     public void execute(final Context context, final String type, final AdyoRequestCallback callback) {
@@ -97,11 +103,14 @@ public abstract class AdyoRestRequest {
     private Request buildRequest(Context context) {
         Request.Builder builder = new Request.Builder();
 
-        builder.method(getMethod(context), (getBody(context) != null) ? RequestBody.create(getMediaType(context), getBody(context)) : null);
+        // Body and headers are built once each: getHeaders used to be called again for every header added.
+        byte[] body = getBody(context);
+        builder.method(getMethod(context), (body != null) ? RequestBody.create(getMediaType(context), body) : null);
         builder.url(getURL(context));
-        if (getHeaders(context) != null) {
-            for (String key : getHeaders(context).keySet()) {
-                builder.addHeader(key, getHeaders(context).get(key));
+        Map<String, String> headers = getHeaders(context);
+        if (headers != null) {
+            for (Map.Entry<String, String> header : headers.entrySet()) {
+                builder.addHeader(header.getKey(), header.getValue());
             }
         }
 
