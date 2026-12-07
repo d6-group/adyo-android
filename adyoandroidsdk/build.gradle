@@ -3,7 +3,7 @@ plugins {
     id 'maven-publish'
 }
 
-version = "1.1.7.22"
+version = "1.1.7.23"
 group = "za.co.adyo.android"                                        // Maven Group ID for the artifact
 
 android {
@@ -18,7 +18,7 @@ android {
         minSdkVersion 21
         targetSdkVersion 34
         versionCode 3
-        versionName "1.1.7.22"
+        versionName "1.1.7.23"
 
         // Required for our library version retrieval to work as of Android Studio 4.1.0: https://issuetracker.google.com/issues/158695880
         buildConfigField 'int', 'VERSION_CODE', "${project.android_version_code}"

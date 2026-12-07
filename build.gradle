@@ -2,7 +2,7 @@
 buildscript {
     // Required for our library version retrieval to work as of Android Studio 4.1.0: https://issuetracker.google.com/issues/158695880
     project.ext.set("android_version_code", 3)
-    project.ext.set("android_version_name", "1.1.7.22")
+    project.ext.set("android_version_name", "1.1.7.23")
 
     repositories {
         google()

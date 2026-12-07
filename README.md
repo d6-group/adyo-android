@@ -17,7 +17,7 @@ Add this line to your app's `build.gradle` under `dependencies`:
 
 ```groovy
 dependencies {
-  implementation 'za.co.adyo:adyoandroidsdk:1.1.7.22'
+  implementation 'za.co.adyo:adyoandroidsdk:1.1.7.23'
 }
 ```
 
